@@ -37,7 +37,6 @@ def config(monkeypatch):
     monkeypatch.setenv("ALERT_PHONE_NUMBERS", "+14155550001,+14155550002")
     monkeypatch.delenv("CALL_COOLDOWN_MINUTES", raising=False)
     main.LAST_SENT.clear()
-    main.SENDING.clear()
 
 
 def deliver(times, concurrently):
@@ -65,6 +64,7 @@ def test_repeated_deliveries_call_each_number_once(monkeypatch, concurrently):
 
     assert sorted(called) == ["+14155550001", "+14155550002"]
     assert [r.json().get("skipped") for r in responses].count("rate-limited") == 2
+    assert len(main.SENDING) == 0  # finished alerts leave no lock behind
 
 
 @pytest.mark.parametrize("concurrently", [True, False])

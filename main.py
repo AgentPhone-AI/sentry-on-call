@@ -4,7 +4,7 @@ import hmac
 import json
 import os
 import time
-from collections import defaultdict
+from weakref import WeakValueDictionary
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -15,8 +15,9 @@ CALL_LEVELS = {"fatal", "error"}
 app = FastAPI()
 
 LAST_SENT: dict[str, float] = {}
-# One lock per alert, held while it is being sent.
-SENDING: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+# One lock per alert, held while it is being sent. An entry goes away by itself
+# once no request is using its lock.
+SENDING: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 def require(name: str) -> str:
@@ -88,7 +89,8 @@ async def sentry_webhook(request: Request):
     rate_key = f"{issue_key}:{channel}"
     # A repeat delivery that arrives while this alert is still being sent waits
     # for the outcome: skipped if someone was reached, sent if nobody was.
-    async with SENDING[rate_key]:
+    lock = SENDING.setdefault(rate_key, asyncio.Lock())
+    async with lock:
         now = time.time()
         last = LAST_SENT.get(rate_key, 0)
         if now - last < cooldown_minutes * 60:
