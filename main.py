@@ -94,6 +94,10 @@ async def sentry_webhook(request: Request):
             "seconds_until_unlock": int(cooldown_minutes * 60 - (now - last)),
         }
 
+    # Start the cooldown before the first await: a second delivery of this alert
+    # that arrives while the calls are being placed must not ring everyone again.
+    LAST_SENT[rate_key] = now
+
     async with httpx.AsyncClient(timeout=15) as client:
         if is_call:
             tasks = [
@@ -113,9 +117,9 @@ async def sentry_webhook(request: Request):
 
     errors = [r for r in results if isinstance(r, Exception)]
     if len(errors) == len(results):
+        # Nobody was reached, so let the next delivery try again.
+        LAST_SENT.pop(rate_key, None)
         raise HTTPException(status_code=502, detail=f"all sends failed: {errors[0]!r}")
-
-    LAST_SENT[rate_key] = now
 
     return {
         "ok": True,
