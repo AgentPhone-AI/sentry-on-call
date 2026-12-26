@@ -37,6 +37,7 @@ def config(monkeypatch):
     monkeypatch.setenv("ALERT_PHONE_NUMBERS", "+14155550001,+14155550002")
     monkeypatch.delenv("CALL_COOLDOWN_MINUTES", raising=False)
     main.LAST_SENT.clear()
+    main.SENDING.clear()
 
 
 def deliver(times, concurrently):
@@ -66,16 +67,19 @@ def test_repeated_deliveries_call_each_number_once(monkeypatch, concurrently):
     assert [r.json().get("skipped") for r in responses].count("rate-limited") == 2
 
 
-def test_cooldown_is_released_when_every_call_fails(monkeypatch):
+@pytest.mark.parametrize("concurrently", [True, False])
+def test_next_delivery_tries_again_when_every_call_fails(monkeypatch, concurrently):
     attempts = []
 
     async def place_call(client, api_key, agent_id, to_number, *rest):
         attempts.append(to_number)
-        if len(attempts) <= 2:
+        failing = len(attempts) <= 2
+        await asyncio.sleep(0.05)
+        if failing:
             raise httpx.ConnectError("down")
 
     monkeypatch.setattr(main, "place_call", place_call)
-    responses = deliver(2, concurrently=False)
+    responses = deliver(2, concurrently)
 
-    assert [r.status_code for r in responses] == [502, 200]
+    assert sorted(r.status_code for r in responses) == [200, 502]
     assert len(attempts) == 4

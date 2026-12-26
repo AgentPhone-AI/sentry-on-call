@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import time
+from collections import defaultdict
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -14,6 +15,8 @@ CALL_LEVELS = {"fatal", "error"}
 app = FastAPI()
 
 LAST_SENT: dict[str, float] = {}
+# One lock per alert, held while it is being sent.
+SENDING: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
 def require(name: str) -> str:
@@ -83,43 +86,42 @@ async def sentry_webhook(request: Request):
 
     issue_key = str(issue.get("id") or title)
     rate_key = f"{issue_key}:{channel}"
-    now = time.time()
-    last = LAST_SENT.get(rate_key, 0)
-    if now - last < cooldown_minutes * 60:
-        return {
-            "ok": True,
-            "skipped": "rate-limited",
-            "channel": channel,
-            "issue_id": issue_key,
-            "seconds_until_unlock": int(cooldown_minutes * 60 - (now - last)),
-        }
+    # A repeat delivery that arrives while this alert is still being sent waits
+    # for the outcome: skipped if someone was reached, sent if nobody was.
+    async with SENDING[rate_key]:
+        now = time.time()
+        last = LAST_SENT.get(rate_key, 0)
+        if now - last < cooldown_minutes * 60:
+            return {
+                "ok": True,
+                "skipped": "rate-limited",
+                "channel": channel,
+                "issue_id": issue_key,
+                "seconds_until_unlock": int(cooldown_minutes * 60 - (now - last)),
+            }
 
-    # Start the cooldown before the first await: a second delivery of this alert
-    # that arrives while the calls are being placed must not ring everyone again.
-    LAST_SENT[rate_key] = now
+        async with httpx.AsyncClient(timeout=15) as client:
+            if is_call:
+                tasks = [
+                    place_call(client, api_key, agent_id, n, level, project, environment, title)
+                    for n in numbers
+                ]
+            else:
+                sms_body = f"[{level.upper()}] {project} ({environment}): {title}"
+                if url:
+                    sms_body = f"{sms_body}\n{url}"
+                tasks = [
+                    send_sms(client, api_key, agent_id, n, sms_body)
+                    for n in numbers
+                ]
 
-    async with httpx.AsyncClient(timeout=15) as client:
-        if is_call:
-            tasks = [
-                place_call(client, api_key, agent_id, n, level, project, environment, title)
-                for n in numbers
-            ]
-        else:
-            sms_body = f"[{level.upper()}] {project} ({environment}): {title}"
-            if url:
-                sms_body = f"{sms_body}\n{url}"
-            tasks = [
-                send_sms(client, api_key, agent_id, n, sms_body)
-                for n in numbers
-            ]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        errors = [r for r in results if isinstance(r, Exception)]
+        if len(errors) == len(results):
+            raise HTTPException(status_code=502, detail=f"all sends failed: {errors[0]!r}")
 
-    errors = [r for r in results if isinstance(r, Exception)]
-    if len(errors) == len(results):
-        # Nobody was reached, so let the next delivery try again.
-        LAST_SENT.pop(rate_key, None)
-        raise HTTPException(status_code=502, detail=f"all sends failed: {errors[0]!r}")
+        LAST_SENT[rate_key] = now
 
     return {
         "ok": True,
